@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import dns from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +17,7 @@ const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
 const MAX_ERROR_TEXT = 1000;
 
-// 网关主机之外的图片地址：拒绝回环、私网、链路本地、CGNAT、fake-IP、组播与保留段
+// 非网关的图片地址：拒绝回环、私网、链路本地、CGNAT、fake-IP、组播与保留段（fake-IP 段的 https 例外见 addressAllowed）
 const BLOCKED_ADDRESSES = new net.BlockList();
 for (const [address, prefix] of [
   ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
@@ -23,6 +26,8 @@ for (const [address, prefix] of [
 for (const [address, prefix] of [['::', 128], ['::1', 128], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]]) {
   BLOCKED_ADDRESSES.addSubnet(address, prefix, 'ipv6');
 }
+const FAKE_IP_RANGE = new net.BlockList();
+FAKE_IP_RANGE.addSubnet('198.18.0.0', 15, 'ipv4');
 
 function parseEnv(content) {
   const data = {};
@@ -346,30 +351,62 @@ function describeError(error) {
   return cause && cause !== error.message ? `${error.message}: ${cause}` : String(error?.message ?? error);
 }
 
-function trustedHostsFor(baseUrl, extraHosts) {
-  const hosts = new Set();
+// 下载被安全策略拒绝（目标不是公网地址），失败项会附带提示
+class DownloadRefusedError extends Error {}
+
+function effectivePort(url) {
+  if (url.port) return Number(url.port);
+  return url.protocol === 'https:' ? 443 : 80;
+}
+
+function bareHost(url) {
+  return url.hostname.replace(/^\[|\]$/g, '');
+}
+
+function lookupAll(host) {
+  const family = net.isIP(host);
+  if (family) return Promise.resolve([{ address: host, family }]);
+  return new Promise((resolve) => {
+    dns.lookup(host, { all: true }, (error, addresses) => resolve(error ? [] : addresses));
+  });
+}
+
+// 网关自身（同地址 + 同端口）始终可下载，覆盖 localhost:3688 与 127.0.0.1:3688 这类同一网关的不同写法
+async function resolveGatewayOrigin(baseUrl) {
   try {
-    hosts.add(new URL(baseUrl).hostname.toLowerCase());
+    const url = new URL(baseUrl);
+    const addresses = await lookupAll(bareHost(url));
+    return { addresses: new Set(addresses.map((item) => item.address)), port: effectivePort(url) };
   } catch {
-    // 非法 BASE_URL 会在请求阶段报错，这里不额外处理
-  }
-  for (const host of String(extraHosts || '').split(',')) {
-    if (host.trim()) hosts.add(host.trim().toLowerCase());
-  }
-  return hosts;
-}
-
-// 可通过 OPENAI_IMAGE_TRUSTED_HOSTS 放行的拒绝；携带主机名以便给出可操作的提示
-class UntrustedHostError extends Error {
-  constructor(message, host) {
-    super(message);
-    this.host = host;
+    return { addresses: new Set(), port: 0 };
   }
 }
 
-// 网关主机与显式信任的主机可用 http/任意端口；其余必须是 https、默认端口、非内网字面地址。
-// 证书校验会让解析到内网的恶意域名握手失败，因此 https-only 本身就挡住了大部分 SSRF。
-function assertDownloadAllowed(rawUrl, trustedHosts) {
+function addressAllowed(address, family, { url, viaDns, gateway }) {
+  if (gateway.addresses.has(address) && effectivePort(url) === gateway.port) return true;
+  const type = family === 6 ? 'ipv6' : 'ipv4';
+  if (!BLOCKED_ADDRESSES.check(address, type)) return true;
+  // Clash/Surge 等 fake-IP 代理把域名解析到 198.18.0.0/15：仅允许 https，由证书校验确认对端身份
+  return viaDns && url.protocol === 'https:' && FAKE_IP_RANGE.check(address, type);
+}
+
+// 在 DNS 解析后、建连前过滤地址，连接只会使用通过校验的地址，避免 DNS rebinding
+function guardedLookup(url, gateway) {
+  return (hostname, options, callback) => {
+    dns.lookup(hostname, { ...options, all: true }, (error, addresses) => {
+      if (error) return callback(error);
+      const allowed = addresses.filter((item) => addressAllowed(item.address, item.family, { url, viaDns: true, gateway }));
+      if (allowed.length === 0) {
+        const resolved = addresses.map((item) => item.address).join(', ');
+        return callback(new DownloadRefusedError(`refusing ${hostname}:${effectivePort(url)}: resolves to non-public address ${resolved}`));
+      }
+      if (options.all) return callback(null, allowed);
+      return callback(null, allowed[0].address, allowed[0].family);
+    });
+  };
+}
+
+function parseDownloadUrl(rawUrl) {
   let url;
   try {
     url = new URL(rawUrl);
@@ -377,52 +414,63 @@ function assertDownloadAllowed(rawUrl, trustedHosts) {
     throw new Error('invalid image URL');
   }
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error(`refusing ${url.protocol} image URL`);
-  const host = url.hostname.toLowerCase();
-  if (trustedHosts.has(host)) return url;
-  if (url.protocol !== 'https:') throw new UntrustedHostError(`refusing non-HTTPS image URL on untrusted host ${host}`, host);
-  if (url.port) throw new UntrustedHostError(`refusing explicit port on untrusted host ${host}`, host);
-  if (host === 'localhost' || host.endsWith('.localhost')) throw new UntrustedHostError(`refusing local image host ${host}`, host);
-  const bare = host.replace(/^\[|\]$/g, '');
-  const family = net.isIP(bare);
-  if (family && BLOCKED_ADDRESSES.check(bare, family === 4 ? 'ipv4' : 'ipv6')) {
-    throw new UntrustedHostError(`refusing non-public image address ${bare}`, host);
-  }
   return url;
 }
 
+function requestOnce(url, gateway, signal) {
+  const host = bareHost(url);
+  const literalFamily = net.isIP(host);
+  // IP 字面地址不会经过 lookup，需要在这里单独校验
+  if (literalFamily && !addressAllowed(host, literalFamily, { url, viaDns: false, gateway })) {
+    throw new DownloadRefusedError(`refusing non-public image address ${host}:${effectivePort(url)}`);
+  }
+  const client = url.protocol === 'https:' ? https : http;
+  return new Promise((resolve, reject) => {
+    // agent: false 禁用连接复用，确保每次请求都重新经过地址校验
+    const request = client.get(url, { lookup: guardedLookup(url, gateway), signal, agent: false }, resolve);
+    request.on('error', reject);
+  });
+}
+
 async function readLimitedBody(response) {
-  const declared = Number(response.headers.get('content-length'));
-  if (declared > MAX_DOWNLOAD_BYTES) throw new Error(`image exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
-  if (!response.body) return Buffer.alloc(0);
+  const tooLarge = () => {
+    response.destroy();
+    return new Error(`image exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
+  };
+  if (Number(response.headers['content-length']) > MAX_DOWNLOAD_BYTES) throw tooLarge();
   const chunks = [];
   let total = 0;
-  for await (const chunk of response.body) {
-    total += chunk.byteLength;
-    if (total > MAX_DOWNLOAD_BYTES) throw new Error(`image exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
+  for await (const chunk of response) {
+    total += chunk.length;
+    if (total > MAX_DOWNLOAD_BYTES) throw tooLarge();
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
 }
 
-async function downloadImage(rawUrl, trustedHosts) {
+async function downloadImage(rawUrl, gateway) {
   const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
-  let current = rawUrl;
-  for (let redirects = 0; ; redirects += 1) {
-    const url = assertDownloadAllowed(current, trustedHosts);
-    const response = await fetch(url, { redirect: 'manual', signal });
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel();
-      const location = response.headers.get('location');
-      if (!location) throw new Error(`redirect without Location (HTTP ${response.status})`);
-      if (redirects >= MAX_REDIRECTS) throw new Error(`too many redirects (> ${MAX_REDIRECTS})`);
-      current = new URL(location, url).href;
-      continue;
+  try {
+    let url = parseDownloadUrl(rawUrl);
+    for (let redirects = 0; ; redirects += 1) {
+      const response = await requestOnce(url, gateway, signal);
+      const status = response.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        response.destroy();
+        if (!response.headers.location) throw new Error(`redirect without Location (HTTP ${status})`);
+        if (redirects >= MAX_REDIRECTS) throw new Error(`too many redirects (> ${MAX_REDIRECTS})`);
+        url = parseDownloadUrl(new URL(response.headers.location, url).href);
+        continue;
+      }
+      if (status < 200 || status >= 300) {
+        response.destroy();
+        throw new Error(`download failed with HTTP ${status}`);
+      }
+      return await readLimitedBody(response);
     }
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error(`download failed with HTTP ${response.status}`);
-    }
-    return readLimitedBody(response);
+  } catch (error) {
+    if (signal.aborted) throw new Error(`download timed out after ${DOWNLOAD_TIMEOUT_MS} ms`);
+    throw error;
   }
 }
 
@@ -446,8 +494,8 @@ const EXTENSIONS = {
   'image/svg+xml': '.svg',
 };
 
-async function saveImage(image, { outputDir, index, trustedHosts }) {
-  const bytes = image.bytes ?? (await downloadImage(image.url, trustedHosts));
+async function saveImage(image, { outputDir, index, gateway }) {
+  const bytes = image.bytes ?? (await downloadImage(image.url, gateway));
   const mimeType = sniffImageMimeType(bytes);
   if (!mimeType) {
     const preview = bytes.subarray(0, 32).toString('utf8').replace(/[^\x20-\x7e]/g, '.');
@@ -603,10 +651,11 @@ Options:
 
 Streaming is intentionally unsupported: some providers bill each streamed chunk.
 
-Image URLs in responses are downloaded only from the gateway host, hosts listed in
-OPENAI_IMAGE_TRUSTED_HOSTS, or public HTTPS hosts on the default port (max 3 redirects,
-50 MB, 60 s). Files are saved by their real format (magic bytes). Failed items are
-reported under "failed" with their URL; the exit code is non-zero only if nothing saved.
+Image URLs in responses are downloaded only if they resolve to a public address, or to
+the gateway itself (same address and port as OPENAI_BASE_URL); fake-IP proxy addresses
+(198.18.0.0/15) are allowed over HTTPS only. Max 3 redirects (each re-checked), 50 MB, 60 s.
+Files are saved by their real format (magic bytes). Failed items are reported under
+"failed" with their URL; the exit code is non-zero only if nothing saved.
 
 Environment:
   OPENAI_API_KEY              API key for the OpenAI-compatible endpoint
@@ -635,8 +684,6 @@ Environment:
   OPENAI_IMAGE_USER           Deprecated: use OPENAI_IMAGE_SAFETY_IDENTIFIER
   OPENAI_IMAGE_EXTRA_JSON     Optional JSON object merged into the request body
   OPENAI_IMAGE_TIMEOUT_MS     Image API request timeout in ms, defaults to 600000
-  OPENAI_IMAGE_TRUSTED_HOSTS  Comma-separated hostnames (exact, no scheme/port) whose image
-                              URLs may use http or any port, e.g. a gateway file host
 `);
 }
 
@@ -741,18 +788,18 @@ async function main() {
   }
 
   // 已计费的结果尽量保住：单张失败不影响其余，失败项保留原始 URL 以便手动下载
-  const trustedHosts = trustedHostsFor(baseUrl, readEnvValue(skillEnv, 'OPENAI_IMAGE_TRUSTED_HOSTS'));
+  const gateway = await resolveGatewayOrigin(baseUrl);
   const saved = [];
   const failed = [];
   for (const [index, image] of images.entries()) {
     try {
-      saved.push(await saveImage(image, { outputDir, index, trustedHosts }));
+      saved.push(await saveImage(image, { outputDir, index, gateway }));
     } catch (error) {
       failed.push({
         ...(image.url && { url: image.url }),
         error: describeError(error),
-        ...(error instanceof UntrustedHostError && {
-          hint: `Tell the user. If they trust "${error.host}", they can add it to OPENAI_IMAGE_TRUSTED_HOSTS and rerun; never add it yourself.`,
+        ...(error instanceof DownloadRefusedError && {
+          hint: 'Refused for safety: the URL points to a non-public address. Tell the user; never fetch it another way.',
         }),
       });
     }
