@@ -359,6 +359,14 @@ function trustedHostsFor(baseUrl, extraHosts) {
   return hosts;
 }
 
+// 可通过 OPENAI_IMAGE_TRUSTED_HOSTS 放行的拒绝；携带主机名以便给出可操作的提示
+class UntrustedHostError extends Error {
+  constructor(message, host) {
+    super(message);
+    this.host = host;
+  }
+}
+
 // 网关主机与显式信任的主机可用 http/任意端口；其余必须是 https、默认端口、非内网字面地址。
 // 证书校验会让解析到内网的恶意域名握手失败，因此 https-only 本身就挡住了大部分 SSRF。
 function assertDownloadAllowed(rawUrl, trustedHosts) {
@@ -371,13 +379,13 @@ function assertDownloadAllowed(rawUrl, trustedHosts) {
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error(`refusing ${url.protocol} image URL`);
   const host = url.hostname.toLowerCase();
   if (trustedHosts.has(host)) return url;
-  if (url.protocol !== 'https:') throw new Error(`refusing non-HTTPS image URL on untrusted host ${host}`);
-  if (url.port) throw new Error(`refusing explicit port on untrusted host ${host}`);
-  if (host === 'localhost' || host.endsWith('.localhost')) throw new Error(`refusing local image host ${host}`);
+  if (url.protocol !== 'https:') throw new UntrustedHostError(`refusing non-HTTPS image URL on untrusted host ${host}`, host);
+  if (url.port) throw new UntrustedHostError(`refusing explicit port on untrusted host ${host}`, host);
+  if (host === 'localhost' || host.endsWith('.localhost')) throw new UntrustedHostError(`refusing local image host ${host}`, host);
   const bare = host.replace(/^\[|\]$/g, '');
   const family = net.isIP(bare);
   if (family && BLOCKED_ADDRESSES.check(bare, family === 4 ? 'ipv4' : 'ipv6')) {
-    throw new Error(`refusing non-public image address ${bare}`);
+    throw new UntrustedHostError(`refusing non-public image address ${bare}`, host);
   }
   return url;
 }
@@ -740,11 +748,21 @@ async function main() {
     try {
       saved.push(await saveImage(image, { outputDir, index, trustedHosts }));
     } catch (error) {
-      failed.push({ ...(image.url && { url: image.url }), error: describeError(error) });
+      failed.push({
+        ...(image.url && { url: image.url }),
+        error: describeError(error),
+        ...(error instanceof UntrustedHostError && {
+          hint: `Tell the user. If they trust "${error.host}", they can add it to OPENAI_IMAGE_TRUSTED_HOSTS and rerun; never add it yourself.`,
+        }),
+      });
     }
   }
 
   console.log(JSON.stringify({ files: saved, ...(failed.length > 0 && { failed }) }, null, 2));
+  // 部分失败时退出码仍为 0，stderr 警告确保调用方不会只汇报成功项
+  if (failed.length > 0) {
+    console.error(`WARNING: ${failed.length} of ${images.length} generated image(s) were NOT saved. Report every "failed" entry (url, error, hint) to the user.`);
+  }
   if (saved.length === 0) process.exitCode = 1;
 }
 
