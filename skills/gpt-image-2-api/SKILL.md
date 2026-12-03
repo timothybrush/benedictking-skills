@@ -5,7 +5,7 @@ license: MIT
 compatibility: Designed for Claude Code; requires Node.js and access to an OpenAI-compatible image API.
 metadata:
   author: BenedictKing
-  version: "1.5.0"
+  version: "1.6.0"
   user-invocable: "true"
 allowed-tools: Bash Read Write
 ---
@@ -35,7 +35,7 @@ You can manage the `.env` file manually or through `skill-master env set`.
 - `OPENAI_IMAGE_SAFETY_IDENTIFIER`: optional end-user identifier (hash it), replaces deprecated `OPENAI_IMAGE_USER`
 - `OPENAI_IMAGE_N`: number of images (1-10), defaults to `1`
 - `OPENAI_IMAGE_OUTPUT_FORMAT`: optional output format (`png`, `jpeg`, `webp`, `gif`, `svg`)
-- `OPENAI_IMAGE_FRAME_COUNT` / `OPENAI_IMAGE_FRAME_DURATION_MS`: GIF only, 2–16 frames and 20–2000 ms per frame
+- `OPENAI_IMAGE_FRAME_COUNT` / `OPENAI_IMAGE_FRAME_DURATION_MS`: GIF only, 2–16 frames and 20–2000 ms per frame (multiple of 10)
 - `OPENAI_IMAGE_SVG_MODEL` / `OPENAI_IMAGE_SVG_REASONING`: optional SVG author model and reasoning effort
 - `OPENAI_IMAGE_MARKUP`: optional transparent PNG annotation layer path for edits
 - `OPENAI_IMAGE_FORMAT`: legacy alias for `OPENAI_IMAGE_OUTPUT_FORMAT`
@@ -47,6 +47,8 @@ You can manage the `.env` file manually or through `skill-master env set`.
 - `OPENAI_IMAGE_STYLE`: legacy `dall-e-3` only (`vivid`, `natural`); unsupported for GPT image models
 - `OPENAI_IMAGE_USER`: deprecated, use `OPENAI_IMAGE_SAFETY_IDENTIFIER`
 - `OPENAI_IMAGE_EXTRA_JSON`: optional JSON object merged into the request body (must not contain `stream` or `partial_images`)
+- `OPENAI_IMAGE_TIMEOUT_MS`: image API request timeout, defaults to `600000`
+- `OPENAI_IMAGE_TRUSTED_HOSTS`: comma-separated exact hostnames (no scheme, path or port) whose image URLs may use `http` or a custom port, e.g. a gateway's separate file host
 
 ## Models
 
@@ -72,6 +74,18 @@ Parameter notes from the official docs (verify against your gateway before relyi
 
 Streaming is intentionally unsupported. Some providers bill each streamed chunk as a separate request, and this script only saves the final image anyway. The script never sends `stream` / `partial_images`, and rejects them if they appear in `--extra-json` or `OPENAI_IMAGE_EXTRA_JSON`. Do not work around this with raw `curl` calls that set `stream: true`.
 
+## Output & Download Safety
+
+Saved files are named by their real format, detected from magic bytes (PNG / JPEG / GIF / WebP / SVG), not from `content-type` or the requested `output_format`. Anything else (e.g. an HTML error page) counts as a failure.
+
+When the upstream returns image URLs (including markdown image links in `openai_chat` replies), the script downloads them only if the host is:
+- the `OPENAI_BASE_URL` host or one listed in `OPENAI_IMAGE_TRUSTED_HOSTS` (any scheme/port), or
+- otherwise: `https`, default port, not `localhost`, and not a private / loopback / link-local / CGNAT / `198.18.0.0/15` / multicast literal IP.
+
+Downloads follow at most 3 redirects (each hop re-checked), cap at 50 MB, and time out after 60 s. The API request itself never follows redirects and times out after `OPENAI_IMAGE_TIMEOUT_MS`; a timeout does not cancel upstream billing. Upstream error text is truncated to 1000 characters with the API key masked.
+
+Output is JSON on stdout: `{ "files": [...] }`, plus `"failed": [{ "url", "error" }]` when some items could not be saved. The exit code is non-zero only when nothing was saved. Report failed URLs to the user so they can fetch them manually instead of regenerating (regeneration is billed again); add the host to `OPENAI_IMAGE_TRUSTED_HOSTS` only if it is a gateway host the user trusts.
+
 ## Workflow
 1. Use `scripts/gpt-image-2-api.mjs` for text-to-image and image-edit requests.
 2. If required `OPENAI_*` settings are not available from the current environment or this skill's `.env`, stop and tell the user which variables need to be configured.
@@ -80,7 +94,8 @@ Streaming is intentionally unsupported. Some providers bill each streamed chunk 
 5. Add one or more `--image <path>` arguments to edit/reference an input image.
 6. Use `--mask <path>`, `--mask auto`, or `--markup <path>` only with `openai_images` edits. `--mask` and `--markup` are mutually exclusive.
 7. Save generated files under the user requested output directory, or the current working directory when unspecified.
-8. Report saved file paths and any API errors exactly.
+8. Generation can take minutes: run the script with a Bash timeout of at least 600000 ms, and keep `OPENAI_IMAGE_TIMEOUT_MS` below it.
+9. Report saved file paths, any `failed` entries, and any API errors exactly.
 
 ## Available Scripts
 
@@ -149,7 +164,7 @@ OPENAI_IMAGE_PROTOCOL=openai_chat node scripts/gpt-image-2-api.mjs --prompt "a c
 | `complexity` | no | string | `high` on 2.5/2.6 | Planning effort: `low`, `medium`, `high` |
 | `output-format` | no | string | endpoint default | `png`, `jpeg`, `webp`, `gif`, `svg` |
 | `frame-count` | no | integer | `9` | GIF only: 2–16 frames |
-| `frame-duration-ms` | no | integer | `200` | GIF only: 20–2000 ms per frame |
+| `frame-duration-ms` | no | integer | `200` | GIF only: 20–2000 ms per frame, multiple of 10 |
 | `svg-model` | no | string | — | SVG only: author model |
 | `svg-reasoning` | no | string | — | SVG only: author reasoning effort |
 | `markup` | no | path | — | Edits only: transparent PNG annotation layer over the first input image, same dimensions; mutually exclusive with `mask` |
@@ -162,6 +177,7 @@ OPENAI_IMAGE_PROTOCOL=openai_chat node scripts/gpt-image-2-api.mjs --prompt "a c
 | `style` | no | string | endpoint default | Legacy `dall-e-3` only: `vivid`, `natural` |
 | `user` | no | string | — | Deprecated, use `safety-identifier` |
 | `format` | no | string | — | Legacy alias for `output-format` |
+| `timeout-ms` | no | integer | `600000` | Image API request timeout |
 
 ### Size Behavior
 

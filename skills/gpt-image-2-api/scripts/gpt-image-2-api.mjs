@@ -1,11 +1,28 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const DEFAULT_TIMEOUT_MS = 600_000;
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
+const MAX_ERROR_TEXT = 1000;
+
+// 网关主机之外的图片地址：拒绝回环、私网、链路本地、CGNAT、fake-IP、组播与保留段
+const BLOCKED_ADDRESSES = new net.BlockList();
+for (const [address, prefix] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+  ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 4], ['240.0.0.0', 4],
+]) BLOCKED_ADDRESSES.addSubnet(address, prefix, 'ipv4');
+for (const [address, prefix] of [['::', 128], ['::1', 128], ['fc00::', 7], ['fe80::', 10], ['ff00::', 8]]) {
+  BLOCKED_ADDRESSES.addSubnet(address, prefix, 'ipv6');
+}
 
 function parseEnv(content) {
   const data = {};
@@ -83,6 +100,7 @@ const VALUE_ARGS = new Set([
   '--svg-model',
   '--svg-reasoning',
   '--style',
+  '--timeout-ms',
   '--user',
 ]);
 
@@ -223,16 +241,7 @@ function appendFormValue(form, key, value) {
 
 function decodeDataUrl(value) {
   if (!value.startsWith('data:') || !value.includes(';base64,')) return undefined;
-  const [header, data] = value.split(',', 2);
-  const mimeType = header.replace(/^data:/, '').split(';', 1)[0] || 'image/png';
-  return decodeBase64Image(data, mimeType);
-}
-
-function decodeBase64Image(base64, mimeType = 'image/png') {
-  return {
-    bytes: Buffer.from(base64, 'base64'),
-    mimeType,
-  };
+  return { bytes: Buffer.from(value.split(',', 2)[1], 'base64') };
 }
 
 function mimeTypeForPath(filePath) {
@@ -273,28 +282,19 @@ function addImageUrl(value, images) {
 function addImageObject(value, images) {
   if (!value || typeof value !== 'object') return;
   const imageBase64 = value.b64_json || value.image_base64;
-  if (typeof imageBase64 === 'string' && imageBase64) {
-    const mimeType = value.mime_type || value.mimeType || mimeTypeForOutputFormat(value.output_format) || 'image/png';
-    images.push(decodeBase64Image(imageBase64, mimeType));
-  }
+  if (typeof imageBase64 === 'string' && imageBase64) images.push({ bytes: Buffer.from(imageBase64, 'base64') });
   if (typeof value.url === 'string') addImageUrl(value.url, images);
   if (value.image_url && typeof value.image_url.url === 'string') addImageUrl(value.image_url.url, images);
   if (typeof value.image_url === 'string') addImageUrl(value.image_url, images);
   if (value.image && typeof value.image === 'object') addImageObject(value.image, images);
 }
 
-function mimeTypeForOutputFormat(outputFormat) {
-  if (!outputFormat) return undefined;
-  return outputFormat === 'svg' ? 'image/svg+xml' : `image/${outputFormat}`;
-}
-
 function collectImages(protocol, payload) {
   if (protocol === 'openai_images') {
-    const payloadMimeType = mimeTypeForOutputFormat(payload.output_format);
     return Array.isArray(payload.data)
       ? payload.data.flatMap((item) => {
           const images = [];
-          addImageObject({ mime_type: payloadMimeType, ...item }, images);
+          addImageObject(item, images);
           return images;
         })
       : [];
@@ -331,32 +331,123 @@ function extractChatText(payload) {
   return texts.join('\n');
 }
 
-function summarizeNoImagePayload(protocol, payload) {
+function sanitizeUpstreamText(text, apiKey) {
+  const redacted = apiKey ? String(text).split(apiKey).join('***') : String(text);
+  return redacted.length > MAX_ERROR_TEXT ? `${redacted.slice(0, MAX_ERROR_TEXT)}...` : redacted;
+}
+
+function summarizeNoImagePayload(protocol, payload, apiKey) {
   const chatText = protocol === 'openai_chat' ? extractChatText(payload) : '';
-  const summary = chatText || JSON.stringify(payload);
-  return summary.length > 1000 ? `${summary.slice(0, 1000)}...` : summary;
+  return sanitizeUpstreamText(chatText || JSON.stringify(payload), apiKey);
 }
 
-async function resolveImageBytes(image) {
-  if (image.bytes) return image;
-  if (!image.url) throw new Error('Image response item has neither bytes nor url');
-  const response = await fetch(image.url);
-  if (!response.ok) throw new Error(`Failed to download image URL: HTTP ${response.status}`);
-  const contentType = response.headers?.get?.('content-type') || 'image/png';
-  return {
-    bytes: Buffer.from(await response.arrayBuffer()),
-    mimeType: contentType.split(';', 1)[0].trim() || 'image/png',
-  };
+function describeError(error) {
+  const cause = error?.cause?.message;
+  return cause && cause !== error.message ? `${error.message}: ${cause}` : String(error?.message ?? error);
 }
 
-function extensionForMimeType(mimeType) {
-  const normalized = String(mimeType || '').toLowerCase();
-  if (normalized.includes('jpeg')) return '.jpg';
-  if (normalized.includes('png')) return '.png';
-  if (normalized.includes('webp')) return '.webp';
-  if (normalized.includes('gif')) return '.gif';
-  if (normalized.includes('svg') || normalized.includes('xml')) return '.svg';
-  return '.bin';
+function trustedHostsFor(baseUrl, extraHosts) {
+  const hosts = new Set();
+  try {
+    hosts.add(new URL(baseUrl).hostname.toLowerCase());
+  } catch {
+    // 非法 BASE_URL 会在请求阶段报错，这里不额外处理
+  }
+  for (const host of String(extraHosts || '').split(',')) {
+    if (host.trim()) hosts.add(host.trim().toLowerCase());
+  }
+  return hosts;
+}
+
+// 网关主机与显式信任的主机可用 http/任意端口；其余必须是 https、默认端口、非内网字面地址。
+// 证书校验会让解析到内网的恶意域名握手失败，因此 https-only 本身就挡住了大部分 SSRF。
+function assertDownloadAllowed(rawUrl, trustedHosts) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new Error('invalid image URL');
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) throw new Error(`refusing ${url.protocol} image URL`);
+  const host = url.hostname.toLowerCase();
+  if (trustedHosts.has(host)) return url;
+  if (url.protocol !== 'https:') throw new Error(`refusing non-HTTPS image URL on untrusted host ${host}`);
+  if (url.port) throw new Error(`refusing explicit port on untrusted host ${host}`);
+  if (host === 'localhost' || host.endsWith('.localhost')) throw new Error(`refusing local image host ${host}`);
+  const bare = host.replace(/^\[|\]$/g, '');
+  const family = net.isIP(bare);
+  if (family && BLOCKED_ADDRESSES.check(bare, family === 4 ? 'ipv4' : 'ipv6')) {
+    throw new Error(`refusing non-public image address ${bare}`);
+  }
+  return url;
+}
+
+async function readLimitedBody(response) {
+  const declared = Number(response.headers.get('content-length'));
+  if (declared > MAX_DOWNLOAD_BYTES) throw new Error(`image exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
+  if (!response.body) return Buffer.alloc(0);
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of response.body) {
+    total += chunk.byteLength;
+    if (total > MAX_DOWNLOAD_BYTES) throw new Error(`image exceeds ${MAX_DOWNLOAD_BYTES} bytes`);
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function downloadImage(rawUrl, trustedHosts) {
+  const signal = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+  let current = rawUrl;
+  for (let redirects = 0; ; redirects += 1) {
+    const url = assertDownloadAllowed(current, trustedHosts);
+    const response = await fetch(url, { redirect: 'manual', signal });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel();
+      const location = response.headers.get('location');
+      if (!location) throw new Error(`redirect without Location (HTTP ${response.status})`);
+      if (redirects >= MAX_REDIRECTS) throw new Error(`too many redirects (> ${MAX_REDIRECTS})`);
+      current = new URL(location, url).href;
+      continue;
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`download failed with HTTP ${response.status}`);
+    }
+    return readLimitedBody(response);
+  }
+}
+
+// 以文件头判定真实格式，不信任 content-type / output_format；识别不了的一律视为失败
+function sniffImageMimeType(bytes) {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  const magic = bytes.subarray(0, 12).toString('latin1');
+  if (magic.startsWith('GIF87a') || magic.startsWith('GIF89a')) return 'image/gif';
+  if (magic.startsWith('RIFF') && magic.slice(8, 12) === 'WEBP') return 'image/webp';
+  const head = bytes.subarray(0, 4096).toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  if (head.startsWith('<') && /<svg[\s>]/i.test(head) && !/<html[\s>]/i.test(head)) return 'image/svg+xml';
+  return undefined;
+}
+
+const EXTENSIONS = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/svg+xml': '.svg',
+};
+
+async function saveImage(image, { outputDir, index, trustedHosts }) {
+  const bytes = image.bytes ?? (await downloadImage(image.url, trustedHosts));
+  const mimeType = sniffImageMimeType(bytes);
+  if (!mimeType) {
+    const preview = bytes.subarray(0, 32).toString('utf8').replace(/[^\x20-\x7e]/g, '.');
+    throw new Error(`response is not a recognized image (${bytes.length} bytes, starts with "${preview}")`);
+  }
+  const filePath = path.join(outputDir, `gpt-image-2-${Date.now()}-${index + 1}${EXTENSIONS[mimeType]}`);
+  await writeFile(filePath, bytes);
+  return filePath;
 }
 
 function parseOptionalInt(value, name) {
@@ -404,6 +495,8 @@ function validateArgs({ protocol, operation, n, responseFormat, outputFormat, ba
   if (outputFormat === 'gif') {
     if (frameCount !== undefined && (frameCount < 2 || frameCount > 16)) throw new Error('--frame-count must be 2-16');
     if (frameDurationMs !== undefined && (frameDurationMs < 20 || frameDurationMs > 2000)) throw new Error('--frame-duration-ms must be 20-2000');
+    // GIF 帧延迟以 1/100 秒存储，非 10 的倍数会被上游静默舍入
+    if (frameDurationMs !== undefined && frameDurationMs % 10 !== 0) throw new Error('--frame-duration-ms must be a multiple of 10');
   } else if (frameCount !== undefined || frameDurationMs !== undefined) {
     throw new Error('--frame-count and --frame-duration-ms require --output-format gif');
   }
@@ -465,11 +558,11 @@ function buildRequestOptions({ protocol, operation, apiKey, baseUrl, model, prom
   };
 }
 
-function parsePayload(text) {
+function parsePayload(text, apiKey) {
   try {
     return JSON.parse(text);
   } catch {
-    throw new Error(`Image API returned non-JSON response: ${text.slice(0, 1000)}`);
+    throw new Error(`Image API returned non-JSON response: ${sanitizeUpstreamText(text, apiKey)}`);
   }
 }
 
@@ -486,7 +579,7 @@ Options:
   --response-format <str>     Legacy dall-e models only: url, b64_json
   --output-format <str>       Output format: png, jpeg, webp, gif, svg
   --frame-count <int>         GIF only: 2-16 frames, defaults to 9
-  --frame-duration-ms <int>   GIF only: 20-2000 ms per frame, defaults to 200
+  --frame-duration-ms <int>   GIF only: 20-2000 ms per frame, multiple of 10, defaults to 200
   --svg-model <str>           SVG only: author model for output_format=svg
   --svg-reasoning <str>       SVG only: author reasoning effort, e.g. low, high, max
   --output-compression <int>  Compression level 0-100 for jpeg/webp
@@ -498,8 +591,14 @@ Options:
   --safety-identifier <str>   End-user identifier (hash it); replaces deprecated --user
   --user <str>                Deprecated: use --safety-identifier
   --format <str>              Legacy alias kept for compatibility
+  --timeout-ms <int>          Image API request timeout, defaults to 600000
 
 Streaming is intentionally unsupported: some providers bill each streamed chunk.
+
+Image URLs in responses are downloaded only from the gateway host, hosts listed in
+OPENAI_IMAGE_TRUSTED_HOSTS, or public HTTPS hosts on the default port (max 3 redirects,
+50 MB, 60 s). Files are saved by their real format (magic bytes). Failed items are
+reported under "failed" with their URL; the exit code is non-zero only if nothing saved.
 
 Environment:
   OPENAI_API_KEY              API key for the OpenAI-compatible endpoint
@@ -515,7 +614,7 @@ Environment:
   OPENAI_IMAGE_OUTPUT_FORMAT  Optional output format: png, jpeg, webp, gif, svg
   OPENAI_IMAGE_FORMAT         Legacy alias for OPENAI_IMAGE_OUTPUT_FORMAT
   OPENAI_IMAGE_FRAME_COUNT    Optional GIF frame count 2-16
-  OPENAI_IMAGE_FRAME_DURATION_MS Optional GIF frame delay 20-2000 ms
+  OPENAI_IMAGE_FRAME_DURATION_MS Optional GIF frame delay 20-2000 ms, multiple of 10
   OPENAI_IMAGE_SVG_MODEL      Optional SVG author model
   OPENAI_IMAGE_SVG_REASONING  Optional SVG author reasoning effort
   OPENAI_IMAGE_MARKUP         Optional markup overlay path for edits
@@ -527,6 +626,9 @@ Environment:
   OPENAI_IMAGE_STYLE          Legacy dall-e-3 only: vivid, natural
   OPENAI_IMAGE_USER           Deprecated: use OPENAI_IMAGE_SAFETY_IDENTIFIER
   OPENAI_IMAGE_EXTRA_JSON     Optional JSON object merged into the request body
+  OPENAI_IMAGE_TIMEOUT_MS     Image API request timeout in ms, defaults to 600000
+  OPENAI_IMAGE_TRUSTED_HOSTS  Comma-separated hostnames (exact, no scheme/port) whose image
+                              URLs may use http or any port, e.g. a gateway file host
 `);
 }
 
@@ -563,6 +665,8 @@ async function main() {
   const user = readArg('--user', readEnvValue(skillEnv, 'OPENAI_IMAGE_USER'));
   const cliExtraParams = parseJsonObject(readArg('--extra-json', readEnvValue(skillEnv, 'OPENAI_IMAGE_EXTRA_JSON')), 'OPENAI_IMAGE_EXTRA_JSON');
   assertNoStreaming(cliExtraParams, '--extra-json / OPENAI_IMAGE_EXTRA_JSON');
+  const timeoutMs = parseOptionalInt(readArg('--timeout-ms', readEnvValue(skillEnv, 'OPENAI_IMAGE_TIMEOUT_MS')), '--timeout-ms') ?? DEFAULT_TIMEOUT_MS;
+  if (timeoutMs <= 0) throw new Error('--timeout-ms must be a positive integer');
   const outputDir = path.resolve(readArg('--output', process.cwd()));
   const imagePaths = [...readArgs('--image'), ...readArgs('--input')];
   const inputImages = await Promise.all(imagePaths.map(readImageInput));
@@ -615,32 +719,48 @@ async function main() {
     extraParams,
   });
 
-  const response = await fetch(url, options);
+  const response = await fetchImageApi(url, options, timeoutMs);
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(`Image API failed with HTTP ${response.status}: ${text}`);
+    throw new Error(`Image API failed with HTTP ${response.status}: ${sanitizeUpstreamText(text, apiKey)}`);
   }
 
-  const payload = parsePayload(text);
+  const payload = parsePayload(text, apiKey);
   await mkdir(outputDir, { recursive: true });
-  const saved = [];
   const images = collectImages(protocol, payload);
+  if (images.length === 0) {
+    throw new Error(`Image API response returned no image for ${protocol}. Upstream response: ${summarizeNoImagePayload(protocol, payload, apiKey)}`);
+  }
 
+  // 已计费的结果尽量保住：单张失败不影响其余，失败项保留原始 URL 以便手动下载
+  const trustedHosts = trustedHostsFor(baseUrl, readEnvValue(skillEnv, 'OPENAI_IMAGE_TRUSTED_HOSTS'));
+  const saved = [];
+  const failed = [];
   for (const [index, image] of images.entries()) {
-    const resolved = await resolveImageBytes(image);
-    const filePath = path.join(outputDir, `gpt-image-2-${Date.now()}-${index + 1}${extensionForMimeType(resolved.mimeType)}`);
-    await writeFile(filePath, resolved.bytes);
-    saved.push(filePath);
+    try {
+      saved.push(await saveImage(image, { outputDir, index, trustedHosts }));
+    } catch (error) {
+      failed.push({ ...(image.url && { url: image.url }), error: describeError(error) });
+    }
   }
 
-  if (saved.length === 0) {
-    throw new Error(`Image API response returned no image for ${protocol}. Upstream response: ${summarizeNoImagePayload(protocol, payload)}`);
-  }
+  console.log(JSON.stringify({ files: saved, ...(failed.length > 0 && { failed }) }, null, 2));
+  if (saved.length === 0) process.exitCode = 1;
+}
 
-  console.log(JSON.stringify({ files: saved }, null, 2));
+async function fetchImageApi(url, options, timeoutMs) {
+  try {
+    // 禁止重定向：POST 被 30x 改写为 GET 只会得到难以理解的错误，也避免凭据被带到别的主机
+    return await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+  } catch (error) {
+    if (error?.name === 'TimeoutError') {
+      throw new Error(`Image API request timed out after ${timeoutMs} ms (the upstream may still finish and bill the request)`);
+    }
+    throw error;
+  }
 }
 
 main().catch((error) => {
-  console.error(error.message);
+  console.error(describeError(error));
   process.exit(1);
 });
